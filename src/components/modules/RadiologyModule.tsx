@@ -4,6 +4,7 @@ import { Maximize2, Scan, Sparkles, UploadCloud, ZoomIn, ZoomOut } from 'lucide-
 import { useApp } from '../../contexts/AppContext';
 import { SAMPLE_RADIOLOGY_STUDIES } from '../../data/medicalCatalog';
 import { callAiRouter } from '../../lib/apiClient';
+import { prepareImageForAnalysis } from '../../lib/imageAnalysis';
 import { db, handleFirestoreError, OperationType, uploadMedicalAsset } from '../../lib/firebase';
 import { HighResImageModal } from './HighResImageModal';
 
@@ -65,28 +66,43 @@ export function RadiologyModule() {
 
   const handleFileChange = (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
-    if (!file || !file.type.startsWith('image/')) return;
+    e.target.value = '';
+    if (!file) return;
+    if (!file.type.startsWith('image/')) {
+      setNotice(isAr ? 'اختر ملف صورة صالحاً للأشعة.' : 'Choose a valid scan image file.');
+      return;
+    }
+
+    const title = file.name.replace(/\.[^.]+$/, '');
+    const modality = uploadModality;
+    setNotice(null);
     setUploadedFile(file);
-    setUploadTitle(file.name.replace(/\.[^.]+$/, ''));
-    const reader = new FileReader();
-    reader.onload = () => {
-      if (typeof reader.result === 'string') {
-        setUploadedDataUrl(reader.result);
+    setUploadTitle(title);
+    void prepareImageForAnalysis(file)
+      .then((dataUrl) => {
+        setUploadedDataUrl(dataUrl);
         setSelectedStudy({
           id: 'preview-upload',
           title: file.name,
-          modality: uploadModality,
+          modality,
           studyDate: new Date().toISOString().slice(0, 10),
-          findings: isAr ? 'جاهز للتحليل عبر Z.AI GLM Vision.' : 'Ready for Z.AI GLM Vision inspection.',
-          impression: isAr ? 'اضغط على تحليل الصورة بالذكاء الاصطناعي.' : 'Click Analyze Scan with Z.AI Vision.',
-          imageUrl: reader.result
+          findings: isAr ? 'بدأ التحليل تلقائياً بعد رفع الصورة.' : 'Analysis starts automatically after upload.',
+          impression: isAr ? 'سيظهر التقرير هنا عند اكتمال التحليل.' : 'The report will appear here when analysis is complete.',
+          imageUrl: dataUrl
         });
-      }
-    };
-    reader.readAsDataURL(file);
+        void analyzeCurrentScan({ imageDataUrl: dataUrl, file, title, modality });
+      })
+      .catch((error) => {
+        setNotice(error instanceof Error ? error.message : 'Could not prepare the scan image.');
+      });
   };
 
-  const analyzeCurrentScan = async () => {
+  const analyzeCurrentScan = async (options?: {
+    imageDataUrl?: string;
+    file?: File;
+    title?: string;
+    modality?: RadiologyItem['modality'];
+  }) => {
     setNotice(null);
     if (isGuest || !user) {
       setNotice(
@@ -97,8 +113,10 @@ export function RadiologyModule() {
       return;
     }
 
-    const imageSource = uploadedDataUrl || selectedStudy.imageUrl;
+    const imageSource = options?.imageDataUrl || uploadedDataUrl || selectedStudy.imageUrl;
     if (!imageSource) return;
+    const activeModality = options?.modality || uploadModality;
+    const activeTitle = options?.title || uploadTitle || selectedStudy.title;
 
     const charge = await consumeFeature('radiology_vision');
     if (!charge.ok) {
@@ -108,7 +126,7 @@ export function RadiologyModule() {
 
     setAnalyzing(true);
     try {
-      let dataUrlToSend = uploadedDataUrl;
+      let dataUrlToSend = options?.imageDataUrl || uploadedDataUrl;
       if (!dataUrlToSend && selectedStudy.imageUrl) {
         const resp = await fetch(selectedStudy.imageUrl);
         const blob = await resp.blob();
@@ -119,14 +137,15 @@ export function RadiologyModule() {
         });
       }
 
-      let storedUrl = selectedStudy.imageUrl || '';
-      if (uploadedFile) {
-        storedUrl = (await uploadMedicalAsset(uploadedFile, 'radiology', user.uid)) || '';
+      let storedUrl = options?.file ? '' : selectedStudy.imageUrl || '';
+      const fileToStore = options?.file || uploadedFile;
+      if (fileToStore) {
+        storedUrl = (await uploadMedicalAsset(fileToStore, 'radiology', user.uid)) || '';
       }
 
       const res = await callAiRouter({
         module: 'radiology',
-        prompt: `Review this ${selectedStudy.modality} imaging study (${selectedStudy.title}). Provide structured Findings, Clinical Impression, Plain-Language Patient Explanation, and Uncertainty Caveats.`,
+        prompt: `Review this ${activeModality} imaging study (${activeTitle}). Provide structured Findings, Clinical Impression, Plain-Language Patient Explanation, and Uncertainty Caveats. State image limitations and uncertainty; do not present this as a definitive diagnosis.`,
         imageDataUrl: dataUrlToSend || undefined,
         preferredProvider: 'zai',
         language
@@ -148,8 +167,8 @@ export function RadiologyModule() {
       }
 
       const newReport: Omit<RadiologyItem, 'id'> = {
-        title: (uploadTitle || selectedStudy.title).slice(0, 180),
-        modality: uploadModality,
+        title: activeTitle.slice(0, 180),
+        modality: activeModality,
         studyDate: new Date().toISOString().slice(0, 10),
         findings: res.content.slice(0, 12000),
         impression: `Z.AI GLM Vision (${res.model}) assisted review`,
@@ -203,7 +222,7 @@ export function RadiologyModule() {
             <input type="file" accept="image/*" onChange={handleFileChange} className="hidden" />
             <div className="flex items-center justify-center gap-2 text-xs text-[#22D3EE] font-medium">
               <UploadCloud className="w-4 h-4" />
-              <span>{isAr ? 'رفع صورة أشعة جديدة' : 'Upload Scan Image'}</span>
+              <span>{isAr ? 'رفع صورة أشعة — تحليل تلقائي' : 'Upload Scan — auto-analyzes'}</span>
             </div>
           </label>
 
@@ -325,7 +344,7 @@ export function RadiologyModule() {
             <button
               type="button"
               disabled={analyzing}
-              onClick={analyzeCurrentScan}
+              onClick={() => void analyzeCurrentScan()}
               className="btn-3d-primary px-5 py-2.5 rounded-xl text-xs font-semibold text-white inline-flex items-center gap-2 disabled:opacity-60"
             >
               <Sparkles className="w-4 h-4" />
