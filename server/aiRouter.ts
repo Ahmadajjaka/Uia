@@ -43,6 +43,8 @@ const VISION_CAPABLE_MODELS = new Set([
 const GROQ_API_ENDPOINT = 'https://api.groq.com/openai/v1/chat/completions';
 const XAI_API_ENDPOINT = 'https://api.x.ai/v1/chat/completions';
 const ZAI_API_ENDPOINT = 'https://api.z.ai/api/paas/v4/chat/completions';
+const ZAI_CODING_API_ENDPOINT = 'https://api.z.ai/api/coding/paas/v4/chat/completions';
+const DEFAULT_ZAI_VISION_MODEL = 'glm-4.5v';
 
 export const GROK_AVAILABLE_MODELS = [
   'openai/gpt-oss-120b',
@@ -249,28 +251,46 @@ async function callOpenAiCompatibleChat(params: {
   model: string;
   messages: unknown[];
 }): Promise<string> {
-  const response = await fetch(params.endpoint, {
-    method: 'POST',
-    headers: {
-      'Content-Type': 'application/json',
-      Authorization: `Bearer ${params.apiKey}`
-    },
-    body: JSON.stringify({
-      model: params.model,
-      messages: params.messages,
-      temperature: 0.25
-    }),
-    signal: AbortSignal.timeout(42_000)
-  }).catch((error: unknown) => {
-    if (error instanceof Error && error.name === 'TimeoutError') {
-      throw new Error('Image analysis timed out while waiting for the AI provider. Please try again.');
-    }
-    throw error;
+  const body = JSON.stringify({
+    model: params.model,
+    messages: params.messages,
+    temperature: 0.25
   });
+  const sendRequest = async (endpoint: string) =>
+    fetch(endpoint, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${params.apiKey}`
+      },
+      body,
+      signal: AbortSignal.timeout(42_000)
+    }).catch((error: unknown) => {
+      if (error instanceof Error && error.name === 'TimeoutError') {
+        throw new Error('Image analysis timed out while waiting for the AI provider. Please try again.');
+      }
+      throw error;
+    });
 
+  let response = await sendRequest(params.endpoint);
   if (!response.ok) {
     const errBody = await response.text().catch(() => '');
-    throw new Error(`Provider HTTP ${response.status}: ${errBody.slice(0, 260)}`);
+    const isUnsupportedVisionEndpoint =
+      params.endpoint === ZAI_API_ENDPOINT &&
+      response.status === 400 &&
+      /"code"\s*:\s*"?1210"?/.test(errBody);
+
+    if (isUnsupportedVisionEndpoint) {
+      response = await sendRequest(ZAI_CODING_API_ENDPOINT);
+      if (!response.ok) {
+        const fallbackError = await response.text().catch(() => '');
+        throw new Error(
+          `Z.AI rejected image input on its standard and Coding Plan endpoints (HTTP ${response.status}): ${fallbackError.slice(0, 220)}`
+        );
+      }
+    } else {
+      throw new Error(`Provider HTTP ${response.status}: ${errBody.slice(0, 260)}`);
+    }
   }
 
   const data = (await response.json()) as {
@@ -316,7 +336,9 @@ export async function routeAiRequest(input: RouteAiInput): Promise<RouteAiOutput
   // Verify vision support when image is attached
   if (hasImage && !isModelVisionCapable(selectedModel)) {
     targetProvider = 'zai';
-    selectedModel = runtimeState.zaiModel;
+    selectedModel = isModelVisionCapable(runtimeState.zaiModel)
+      ? runtimeState.zaiModel
+      : DEFAULT_ZAI_VISION_MODEL;
   }
 
   // Combined text + image in auto mode: extract via Z.AI GLM Vision, optionally synthesize with Grok if available
