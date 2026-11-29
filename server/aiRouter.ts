@@ -259,7 +259,13 @@ async function callOpenAiCompatibleChat(params: {
       model: params.model,
       messages: params.messages,
       temperature: 0.25
-    })
+    }),
+    signal: AbortSignal.timeout(42_000)
+  }).catch((error: unknown) => {
+    if (error instanceof Error && error.name === 'TimeoutError') {
+      throw new Error('Image analysis timed out while waiting for the AI provider. Please try again.');
+    }
+    throw error;
   });
 
   if (!response.ok) {

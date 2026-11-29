@@ -218,7 +218,13 @@ export async function callAiRouter(payload: AiRouteRequest): Promise<AiRouteResp
   const res = await fetch('/api/ai/route', {
     method: 'POST',
     headers,
-    body: JSON.stringify(payload)
+    body: JSON.stringify(payload),
+    signal: AbortSignal.timeout(50_000)
+  }).catch((error: unknown) => {
+    if (error instanceof Error && error.name === 'TimeoutError') {
+      throw new Error('Image analysis is taking too long. Please try again.');
+    }
+    throw error;
   });
   const data = await res.json();
   if (!res.ok) {
