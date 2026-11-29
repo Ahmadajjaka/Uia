@@ -3,6 +3,7 @@ import { addDoc, collection, onSnapshot, orderBy, query, serverTimestamp, where 
 import { FlaskConical, UploadCloud } from 'lucide-react';
 import { useApp } from '../../contexts/AppContext';
 import { callAiRouter } from '../../lib/apiClient';
+import { prepareImageForAnalysis } from '../../lib/imageAnalysis';
 import { db, handleFirestoreError, OperationType, uploadMedicalAsset } from '../../lib/firebase';
 
 interface LabMarker {
@@ -17,7 +18,7 @@ interface SavedLabRecord {
   id: string;
   panelName: string;
   summary: string;
-  abnormalCount: number;
+  abnormalCount: number | null;
   markers: LabMarker[];
 }
 
@@ -68,15 +69,23 @@ export function LabAnalyzerModule() {
 
   const handleFile = (file: File) => {
     setSelectedFile(file);
-    if (file.type.startsWith('image/')) {
-      const reader = new FileReader();
-      reader.onload = () => {
-        if (typeof reader.result === 'string') setImageDataUrl(reader.result);
-      };
-      reader.readAsDataURL(file);
-    } else {
+    setAiReport('');
+    setNotice(null);
+    if (!file.type.startsWith('image/')) {
       setImageDataUrl(null);
+      return;
     }
+
+    const uploadedPanelName = file.name.replace(/\.[^.]+$/, '').slice(0, 160);
+    setPanelName(uploadedPanelName || (isAr ? 'تحليل مرفوع' : 'Uploaded report'));
+    void prepareImageForAnalysis(file)
+      .then((dataUrl) => {
+        setImageDataUrl(dataUrl);
+        void runLabAnalysis({ file, imageDataUrl: dataUrl, panelName: uploadedPanelName });
+      })
+      .catch((error) => {
+        setNotice(error instanceof Error ? error.message : 'Could not prepare the lab image.');
+      });
   };
 
   const updateMarkerValue = (idx: number, val: string) => {
@@ -87,7 +96,11 @@ export function LabAnalyzerModule() {
 
   const abnormalMarkers = markers.filter((m) => m.value < m.minRef || m.value > m.maxRef);
 
-  const runLabAnalysis = async () => {
+  const runLabAnalysis = async (options?: {
+    file?: File;
+    imageDataUrl?: string;
+    panelName?: string;
+  }) => {
     setNotice(null);
     if (isGuest || !user) {
       setNotice(
@@ -106,9 +119,12 @@ export function LabAnalyzerModule() {
 
     setAnalyzing(true);
     try {
+      const activeImageDataUrl = options?.imageDataUrl || imageDataUrl;
+      const activeFile = options?.file || selectedFile;
+      const activePanelName = options?.panelName || panelName;
       let imageUrl = '';
-      if (selectedFile && imageDataUrl) {
-        imageUrl = (await uploadMedicalAsset(selectedFile, 'labs', user.uid)) || '';
+      if (activeFile && activeImageDataUrl) {
+        imageUrl = (await uploadMedicalAsset(activeFile, 'labs', user.uid)) || '';
       }
 
       const markerSummary = markers
@@ -122,11 +138,11 @@ export function LabAnalyzerModule() {
 
       const res = await callAiRouter({
         module: 'lab-analyzer',
-        prompt: imageDataUrl
-          ? `Extract all laboratory biomarkers from this uploaded lab image, highlight out-of-reference values, and also interpret these structured markers:\n${markerSummary}`
-          : `Interpret this laboratory panel (${panelName}), explain out-of-reference biomarkers, possible clinical correlations, and recommended follow-up questions:\n${markerSummary}`,
-        imageDataUrl: imageDataUrl || undefined,
-        preferredProvider: imageDataUrl ? 'zai' : 'grok',
+        prompt: activeImageDataUrl
+          ? `Identify the report type before interpreting it. It may be a blood/CBC or hematology test, blood chemistry, urinalysis, semen analysis, stool test, coagulation study, hormone test, microbiology result, pathology report, or another laboratory test. Read only values and units that are visible; preserve the reference ranges printed on the report, flag abnormal values against those ranges, and never invent missing values or ranges. Return a clear structured report with: Test type, extracted results, values outside the printed reference ranges, plain-language explanation, uncertainty/image-quality limitations, and suggested clinician follow-up. Do not use the unrelated sample marker values shown in the manual-entry panel. Uploaded file label: ${activePanelName}. Respond in ${language === 'ar' ? 'Arabic' : 'English'}.`
+          : `Interpret this laboratory panel (${activePanelName}), explain out-of-reference biomarkers, possible clinical correlations, and recommended follow-up questions:\n${markerSummary}`,
+        imageDataUrl: activeImageDataUrl || undefined,
+        preferredProvider: activeImageDataUrl ? 'zai' : 'grok',
         language
       });
 
@@ -148,12 +164,12 @@ export function LabAnalyzerModule() {
       setAiReport(res.content);
       await addDoc(collection(db, 'lab_results'), {
         userId: user.uid,
-        panelName: panelName.slice(0, 160),
+        panelName: activePanelName.slice(0, 160),
         summary: res.content.slice(0, 12000),
-        abnormalCount: abnormalMarkers.length,
-        sourceType: imageDataUrl ? 'image' : 'manual',
+        abnormalCount: activeImageDataUrl ? null : abnormalMarkers.length,
+        sourceType: activeImageDataUrl ? 'image' : 'manual',
         ...(imageUrl ? { imageUrl } : {}),
-        markers,
+        markers: activeImageDataUrl ? [] : markers,
         createdAt: serverTimestamp()
       });
     } catch (err) {
@@ -176,7 +192,11 @@ export function LabAnalyzerModule() {
               </h2>
             </div>
             <span className="text-xs font-mono-tabular text-amber-300">
-              {abnormalMarkers.length} {isAr ? 'خارج المجال' : 'Out of Range'}
+              {imageDataUrl
+                ? isAr
+                  ? 'تحليل صورة'
+                  : 'Image report'
+                : `${abnormalMarkers.length} ${isAr ? 'خارج المجال' : 'Out of Range'}`}
             </span>
           </div>
 
@@ -200,8 +220,8 @@ export function LabAnalyzerModule() {
             <UploadCloud className="w-6 h-6 text-[#22D3EE] mx-auto mb-2" />
             <p className="text-xs text-[#CBD5E1]">
               {isAr
-                ? 'اسحب وأفلت صورة ورقة التحليل هنا لقراءتها عبر Z.AI Vision'
-                : 'Drag & drop a lab report image here for Z.AI Vision extraction'}
+                ? 'ارفع صورة أي تقرير مخبري وسيبدأ تحليلها تلقائياً'
+                : 'Upload a blood, urine, semen, or other lab report image to analyze it automatically'}
             </p>
             <label className="mt-2 inline-block text-xs font-semibold text-[#22D3EE] cursor-pointer hover:underline">
               <input
@@ -228,7 +248,7 @@ export function LabAnalyzerModule() {
           </label>
 
           {/* Editable Biomarker Table */}
-          <div className="space-y-2.5">
+          {!imageDataUrl && <div className="space-y-2.5">
             {markers.map((m, idx) => {
               const outOfRange = m.value < m.minRef || m.value > m.maxRef;
               return (
@@ -265,12 +285,12 @@ export function LabAnalyzerModule() {
                 </div>
               );
             })}
-          </div>
+          </div>}
 
           <button
             type="button"
             disabled={analyzing}
-            onClick={runLabAnalysis}
+            onClick={() => void runLabAnalysis()}
             className="btn-3d-primary w-full py-3 rounded-xl text-sm font-semibold text-white disabled:opacity-60"
           >
             {analyzing
@@ -286,7 +306,7 @@ export function LabAnalyzerModule() {
         {/* Visual Range Chart + AI Report + History */}
         <div className="lg:col-span-6 space-y-5">
           {/* Reference Range SVG Visualization */}
-          <div className="glass-panel rounded-2xl p-6 space-y-4">
+          {!imageDataUrl && <div className="glass-panel rounded-2xl p-6 space-y-4">
             <h3 className="font-display text-sm font-semibold text-[#F4F7FB]">
               {isAr ? 'مخطط القيم مقابل المجال المرجعي' : 'Reference Range Telemetry Chart'}
             </h3>
@@ -321,7 +341,7 @@ export function LabAnalyzerModule() {
                 );
               })}
             </div>
-          </div>
+          </div>}
 
           {notice && (
             <div className="rounded-xl bg-amber-500/10 border border-amber-400/30 p-4 text-xs text-amber-200 flex items-center justify-between gap-3">
@@ -364,7 +384,11 @@ export function LabAnalyzerModule() {
                 >
                   <span className="text-xs font-medium text-[#F4F7FB]">{item.panelName}</span>
                   <span className="text-[11px] font-mono-tabular text-amber-300">
-                    {item.abnormalCount} flagged
+                    {typeof item.abnormalCount !== 'number'
+                      ? isAr
+                        ? 'صورة'
+                        : 'Image'
+                      : `${item.abnormalCount} ${isAr ? 'خارج المجال' : 'flagged'}`}
                   </span>
                 </button>
               ))}
