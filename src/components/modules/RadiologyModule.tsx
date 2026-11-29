@@ -137,11 +137,10 @@ export function RadiologyModule() {
         });
       }
 
-      let storedUrl = options?.file ? '' : selectedStudy.imageUrl || '';
       const fileToStore = options?.file || uploadedFile;
-      if (fileToStore) {
-        storedUrl = (await uploadMedicalAsset(fileToStore, 'radiology', user.uid)) || '';
-      }
+      const storedUrlPromise = fileToStore
+        ? uploadMedicalAsset(fileToStore, 'radiology', user.uid).catch(() => null)
+        : Promise.resolve(selectedStudy.imageUrl || null);
 
       const res = await callAiRouter({
         module: 'radiology',
@@ -151,7 +150,7 @@ export function RadiologyModule() {
         language
       });
 
-      await addDoc(collection(db, 'ai_usage'), {
+      void addDoc(collection(db, 'ai_usage'), {
         userId: user.uid,
         module: 'radiology',
         provider: res.provider,
@@ -171,17 +170,18 @@ export function RadiologyModule() {
         modality: activeModality,
         studyDate: new Date().toISOString().slice(0, 10),
         findings: res.content.slice(0, 12000),
-        impression: `Z.AI GLM Vision (${res.model}) assisted review`,
-        ...(storedUrl && storedUrl.startsWith('http') ? { imageUrl: storedUrl } : {})
+        impression: `Z.AI GLM Vision (${res.model}) assisted review`
       };
 
-      await addDoc(collection(db, 'radiology_reports'), {
-        userId: user.uid,
-        ...newReport,
-        createdAt: serverTimestamp()
-      });
-
       setSelectedStudy({ id: 'latest', ...newReport, imageUrl: imageSource });
+      void storedUrlPromise.then((storedUrl) =>
+        addDoc(collection(db, 'radiology_reports'), {
+          userId: user.uid,
+          ...newReport,
+          ...(storedUrl && storedUrl.startsWith('http') ? { imageUrl: storedUrl } : {}),
+          createdAt: serverTimestamp()
+        })
+      ).catch(() => {});
     } catch (err) {
       setNotice(err instanceof Error ? err.message : 'Radiology analysis failed.');
     } finally {
