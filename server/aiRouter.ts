@@ -34,6 +34,7 @@ const VISION_CAPABLE_MODELS = new Set([
   'glm-5v-turbo',
   'meta-llama/llama-4-scout-17b-16e-instruct',
   'meta-llama/llama-4-maverick-17b-128e-instruct',
+  'qwen/qwen3.8-27b',
   'grok-4.7',
   'grok-4.6',
   'grok-4.5',
@@ -45,12 +46,14 @@ const XAI_API_ENDPOINT = 'https://api.x.ai/v1/chat/completions';
 const ZAI_API_ENDPOINT = 'https://api.z.ai/api/paas/v4/chat/completions';
 const ZAI_CODING_API_ENDPOINT = 'https://api.z.ai/api/coding/paas/v4/chat/completions';
 const DEFAULT_ZAI_VISION_MODEL = 'glm-4.5v';
+const GROQ_VISION_FALLBACK_MODEL = 'qwen/qwen3.8-27b';
 
 export const GROK_AVAILABLE_MODELS = [
   'openai/gpt-oss-120b',
   'openai/gpt-oss-20b',
   'llama-3.3-70b-versatile',
   'meta-llama/llama-4-scout-17b-16e-instruct',
+  GROQ_VISION_FALLBACK_MODEL,
   'grok-4.7',
   'grok-4.6',
   'grok-420-reasoning'
@@ -303,6 +306,42 @@ async function callOpenAiCompatibleChat(params: {
   return content;
 }
 
+async function callZaiVisionWithGroqFallback(params: {
+  apiKey: string;
+  model: string;
+  messages: unknown[];
+}): Promise<{ provider: AiProviderId; model: string; content: string }> {
+  try {
+    const content = await callOpenAiCompatibleChat({
+      endpoint: ZAI_API_ENDPOINT,
+      apiKey: params.apiKey,
+      model: params.model,
+      messages: params.messages
+    });
+    return { provider: 'zai', model: params.model, content };
+  } catch (error) {
+    const isBalanceError =
+      error instanceof Error &&
+      /HTTP 429:.*"code"\s*:\s*"?1113"?/s.test(error.message);
+    if (!isBalanceError) throw error;
+
+    const groqKey = getEffectiveGrokKey();
+    if (!runtimeState.grokEnabled || !groqKey.startsWith('gsk_')) {
+      throw new Error(
+        'Z.AI has insufficient balance and Groq vision fallback is unavailable. Add Z.AI credits or configure a Groq API key.'
+      );
+    }
+
+    const content = await callOpenAiCompatibleChat({
+      endpoint: GROQ_API_ENDPOINT,
+      apiKey: groqKey,
+      model: GROQ_VISION_FALLBACK_MODEL,
+      messages: params.messages
+    });
+    return { provider: 'grok', model: GROQ_VISION_FALLBACK_MODEL, content };
+  }
+}
+
 export async function routeAiRequest(input: RouteAiInput): Promise<RouteAiOutput> {
   const startedAt = Date.now();
   const hasImage = Boolean(input.imageDataUrl && input.imageDataUrl.startsWith('data:image/'));
@@ -370,8 +409,7 @@ export async function routeAiRequest(input: RouteAiInput): Promise<RouteAiOutput
     }
 
     try {
-      const visionText = await callOpenAiCompatibleChat({
-        endpoint: ZAI_API_ENDPOINT,
+      const visionResult = await callZaiVisionWithGroqFallback({
         apiKey: zaiKey,
         model: selectedModel,
         messages: [
@@ -385,10 +423,16 @@ export async function routeAiRequest(input: RouteAiInput): Promise<RouteAiOutput
           }
         ]
       });
+      const visionText = visionResult.content;
 
       // If prompt also requests deep clinical synthesis and Groq/Grok is configured, enrich with it
       const grokKey = getEffectiveGrokKey();
-      if (grokKey && runtimeState.grokEnabled && input.prompt.trim().length > 40) {
+      if (
+        visionResult.provider === 'zai' &&
+        grokKey &&
+        runtimeState.grokEnabled &&
+        input.prompt.trim().length > 40
+      ) {
         try {
           const grokSynthesis = await callOpenAiCompatibleChat({
             endpoint: resolvePrimaryEndpoint(grokKey, runtimeState.grokModel),
@@ -433,16 +477,16 @@ export async function routeAiRequest(input: RouteAiInput): Promise<RouteAiOutput
         timestamp: new Date().toISOString(),
         userEmail: input.userEmail,
         module: input.module,
-        provider: 'zai',
-        model: selectedModel,
+        provider: visionResult.provider,
+        model: visionResult.model,
         hasImage: true,
         status: 'success',
         latencyMs
       });
       return {
         status: 'success',
-        provider: 'zai',
-        model: selectedModel,
+        provider: visionResult.provider,
+        model: visionResult.model,
         content: visionText,
         latencyMs
       };
@@ -506,28 +550,45 @@ export async function routeAiRequest(input: RouteAiInput): Promise<RouteAiOutput
             { type: 'image_url', image_url: { url: input.imageDataUrl } }
           ]
         : input.prompt;
-      const content = await callOpenAiCompatibleChat({
-        endpoint: ZAI_API_ENDPOINT,
-        apiKey: zaiKey,
-        model: selectedModel,
-        messages: [
-          { role: 'system', content: fullSystemPrompt },
-          { role: 'user', content: userContent }
-        ]
-      });
+      const messages = [
+        { role: 'system', content: fullSystemPrompt },
+        { role: 'user', content: userContent }
+      ];
+      const response = hasImage
+        ? await callZaiVisionWithGroqFallback({
+            apiKey: zaiKey,
+            model: selectedModel,
+            messages
+          })
+        : {
+            provider: 'zai' as const,
+            model: selectedModel,
+            content: await callOpenAiCompatibleChat({
+              endpoint: ZAI_API_ENDPOINT,
+              apiKey: zaiKey,
+              model: selectedModel,
+              messages
+            })
+          };
       const latencyMs = Date.now() - startedAt;
       recordLog({
         id: `${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
         timestamp: new Date().toISOString(),
         userEmail: input.userEmail,
         module: input.module,
-        provider: 'zai',
-        model: selectedModel,
+        provider: response.provider,
+        model: response.model,
         hasImage,
         status: 'success',
         latencyMs
       });
-      return { status: 'success', provider: 'zai', model: selectedModel, content, latencyMs };
+      return {
+        status: 'success',
+        provider: response.provider,
+        model: response.model,
+        content: response.content,
+        latencyMs
+      };
     } catch (error) {
       const latencyMs = Date.now() - startedAt;
       const errMsg = error instanceof Error ? error.message : 'Z.AI request failed';
