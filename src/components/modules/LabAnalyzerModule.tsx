@@ -122,10 +122,9 @@ export function LabAnalyzerModule() {
       const activeImageDataUrl = options?.imageDataUrl || imageDataUrl;
       const activeFile = options?.file || selectedFile;
       const activePanelName = options?.panelName || panelName;
-      let imageUrl = '';
-      if (activeFile && activeImageDataUrl) {
-        imageUrl = (await uploadMedicalAsset(activeFile, 'labs', user.uid)) || '';
-      }
+      const imageUrlPromise = activeFile && activeImageDataUrl
+        ? uploadMedicalAsset(activeFile, 'labs', user.uid).catch(() => null)
+        : Promise.resolve(null);
 
       const markerSummary = markers
         .map(
@@ -146,7 +145,7 @@ export function LabAnalyzerModule() {
         language
       });
 
-      await addDoc(collection(db, 'ai_usage'), {
+      void addDoc(collection(db, 'ai_usage'), {
         userId: user.uid,
         module: 'lab-analyzer',
         provider: res.provider,
@@ -161,17 +160,20 @@ export function LabAnalyzerModule() {
         return;
       }
 
-      setAiReport(res.content);
-      await addDoc(collection(db, 'lab_results'), {
-        userId: user.uid,
-        panelName: activePanelName.slice(0, 160),
-        summary: res.content.slice(0, 12000),
-        abnormalCount: activeImageDataUrl ? null : abnormalMarkers.length,
-        sourceType: activeImageDataUrl ? 'image' : 'manual',
-        ...(imageUrl ? { imageUrl } : {}),
-        markers: activeImageDataUrl ? [] : markers,
-        createdAt: serverTimestamp()
-      });
+      const report = res.content;
+      setAiReport(report);
+      void imageUrlPromise.then((imageUrl) =>
+        addDoc(collection(db, 'lab_results'), {
+          userId: user.uid,
+          panelName: activePanelName.slice(0, 160),
+          summary: report.slice(0, 12000),
+          abnormalCount: activeImageDataUrl ? null : abnormalMarkers.length,
+          sourceType: activeImageDataUrl ? 'image' : 'manual',
+          ...(imageUrl ? { imageUrl } : {}),
+          markers: activeImageDataUrl ? [] : markers,
+          createdAt: serverTimestamp()
+        })
+      ).catch(() => {});
     } catch (err) {
       setNotice(err instanceof Error ? err.message : 'Lab interpretation error.');
     } finally {
